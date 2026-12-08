@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """验证数据集（holdout1）一条录制的总控：FR5 运动（fr5_motion）+ 机械臂状态（fr5_record）+ 图像和 IMU（zed_capture）+ 真值（fr5_groundtruth）。
-路径表在 holdout1_paths.py，其他可改参数都在本文件开头。
+路径表在 holdout1_paths.py，连续前进扫视路径在 forward_scan.py。
 
 在 Box 自己的终端里运行（人在机械臂旁边，手边有急停）：
     python3 run_session.py plan [名称 ...]      空跑检查，不动机械臂；不给名称时检查全部 holdout1 路径
     python3 run_session.py speed-test           速度标定（会先确认，不开相机）。WebApp 速度百分比变了才要重跑
     python3 run_session.py record <名称>        录制一条（会先确认）
     python3 run_session.py warmup <路径> --minutes 30   开录前预热：重复走一条路径，不开相机、不存数据（会先确认）
+    python3 run_session.py cue-test             试放人员提示音，不连机械臂、不开相机
 
-录制名称：holdout1 路径 accel_static_a/b、accel_rate_slow_first/fast_first、roll_bidir、trans_level_first/tilt_first、s_path、eight；
+录制名称：holdout1 路径 accel_static_a/b、accel_rate_slow_first/fast_first、roll_bidir、trans_level_first/tilt_first、s_path、eight、forward_scan、linear_50；
 开工核对 right、roll_right（路径组 fast2，由 LIMIT_POSES 里的拖动标记定，这份文件是只读输入）。
 选项：--scale 0.25  按比例降速（路径不变）；--yes  跳过确认（只在你已经看过计划时用）；
       --tag board  加在录制目录名后面（board 带板、rehearsal 演练、sceneA/B/C 区分 S 形的场景）
+      record s_path --cue  场景 A 有人经过，自动加标签 sceneA-people
+      record s_path --scene <场景名> [--cue]  同一新场景的静态/有人配对，自动加 -static/-people
+      record forward_scan --scene <场景名> [--cue]  连续前进扫视，同样支持配对录制
+      record linear_50 --scene <场景名> [--cue]  沿 S 点光轴以 50 mm/s 前进，进出停驻
+      record dev_diag_zupt_A  从 S 点录制 10/30 mm/s 起停，写入独立开发诊断目录
 
 每条录制单独一个目录 SESSIONS_DIR/时间_名称/，相机和机械臂数据都在其中的 save_data/ 里。开头从机械臂当前位姿直接移到录制起点。
 record 需要先有 speed-test 的结果。
@@ -56,6 +62,7 @@ WIGGLE_DEG_S = 20.0          # 同步摆动角速度 °/s（真值脚本要求�
 WIGGLE_CYCLES = 2            # 同步摆动来回次数
 REPOSITION_MPS = 0.05        # 录制前从当前位姿移到录制起点的速度 m/s
 WEBAPP_SPEED_PCT = 60        # WebApp 里的速度百分比（SDK 读不到，照抄过来）；WebApp 改了这里也要改，并重跑 speed-test。
+LINEAR_50_WEBAPP_SPEED_PCT = 10  # 使用单独保存的 10% 实测标定
                              # 60% 时 0.5 m/s 约需 SDK 83%
 ACCEL_PCT = 100              # MoveL 加速度百分比（oacc）；实际加速度看 speed-test 结果，起停太猛就调小再重跑 speed-test
 SPEED_TEST_PCT = 5           # speed-test 去程的速度百分比；没标定时最快为控制器默认速度 1000 mm/s 的 5% = 50 mm/s
@@ -87,10 +94,12 @@ DEV_JOINT_MAX_DEG = [173.0, -22.0, 152.0, -96.0, -10.0, 84.0]
 MIN_FREE_GB = 5.0            # 开始录制前 Box 至少剩余的磁盘空间 GB
 ROBOT_IP = "192.168.58.2"
 SESSIONS_DIR = "~/ROBOT/sessions_verify"
+DEV_DIAG_SESSIONS_DIR = "~/ROBOT/sessions_dev_diag"
 ZED_RECORD = "~/ROBOT/zed_imu/build/zed_record"
 HANDEYE = "~/ROBOT/fr5_verify/handeye_s003_result.json"
 START_POSE = "~/ROBOT/fr5_verify/start_pose.json"
 SPEED_CAL = "~/ROBOT/fr5_verify/speed_calibration.json"
+SPEED_CAL_10 = "~/ROBOT/fr5_verify/speed_calibration_10.json"
 LIMIT_POSES = "~/ROBOT/fr5_verify/limit_poses.json"   # 开发录制时记下的拖动标记（只读）：定开工核对的路径和 speed-test 的路径
 
 # 允许范围 [下限, 上限]，超出就拒绝运行
@@ -150,15 +159,37 @@ from pathlib import Path
 
 import numpy as np
 
+import dev_diag_paths as dd
 import fr5_groundtruth as gt
 import fr5_limits as fl
 import fr5_motion as fm
+import forward_scan as fs
 import holdout1_paths as hp
 from fr5_record import StateRecorder
 from zed_capture import ZedRecord, camera_users
 
 MB_PER_FRAME = 0.8    # zed_record 双目 JPEG 每帧约 0.8 MB
 HANGUP_LOG = Path(tempfile.gettempdir()) / "run_session_hangup.log"  # 有录制目录时改成目录里的 run_session.log
+CUE_LOG = "~/ROBOT/cue_events.log"  # 与 high-speed 的笔记本监听器共用的提示流
+CUE_SOUND_DIR = Path("/usr/share/sounds/freedesktop/stereo")
+CUE_SOUNDS = {"ready": "message.oga", "go": "bell.oga", "leave": "complete.oga"}
+PEOPLE_TAG = "sceneA-people"
+S_PATH_CUES = {
+    "hold_before": ("ready", "准备：留在画面外，听到经过提示后再沿约定路线走"),
+    "leg_4": ("go", "经过：沿约定路线走过画面，始终远离机械臂运动范围"),
+    "leg_9": ("leave", "离场：走出画面并留在外面，直到录制结束"),
+}
+FORWARD_SCAN_CUES = {
+    "hold_before": S_PATH_CUES["hold_before"],
+    "crossing_go": S_PATH_CUES["leg_4"],
+    "crossing_leave": S_PATH_CUES["leg_9"],
+}
+LINEAR_50_CUES = {
+    "hold_before": S_PATH_CUES["hold_before"],
+    "leg_1": S_PATH_CUES["leg_4"],
+    "hold_after": S_PATH_CUES["leg_9"],
+}
+PAIRED_CUES = {"s_path": S_PATH_CUES, fs.NAME: FORWARD_SCAN_CUES, hp.LINEAR_50_NAME: LINEAR_50_CUES}
 
 
 class HangUp(BaseException):
@@ -185,7 +216,9 @@ def motion_config() -> fm.MotionConfig:
 
 
 STARTUP_CHECK_NAMES = ["right", "roll_right"]   # 开工核对：fast2 路径上各录一条带板，看手眼和底座搬动后的精度
-RECORD_NAMES = [*hp.PATHS, *STARTUP_CHECK_NAMES]
+WAYPOINT_PATHS = {**hp.PATHS, fs.NAME: fs.SPEC, hp.LINEAR_50_NAME: hp.LINEAR_50}
+RECORD_NAMES = [*WAYPOINT_PATHS, dd.NAME, *STARTUP_CHECK_NAMES]
+LOW_SPEED_PATHS = {hp.LINEAR_50_NAME, dd.NAME}
 
 
 def pose_note(name: str, segs: list[fm.Segment], start_camera: np.ndarray, f_t_c: np.ndarray) -> tuple[str, list[str]]:
@@ -209,16 +242,24 @@ FULL_SPEED_SCALE = 0.95      # speed-test 的 --scale 不小于这个，测的�
 CAL_KEYS = ("WEBAPP_SPEED_PCT", "ACCEL_PCT", "WIGGLE_DEG")  # 这些改了，speed-test 的结果就不能用了
 
 
-def load_speed_model() -> tuple[fm.SpeedModel | None, str]:
+def expected_webapp_speed(direction: str | None = None) -> int:
+    return LINEAR_50_WEBAPP_SPEED_PCT if direction in LOW_SPEED_PATHS else WEBAPP_SPEED_PCT
+
+
+def load_speed_model(direction: str | None = None) -> tuple[fm.SpeedModel | None, str]:
     """读 speed-test 的结果，返回 (速度模型或 None, 说明)。"""
-    path = p(SPEED_CAL)
+    low_speed = direction in LOW_SPEED_PATHS
+    path = p(SPEED_CAL_10 if low_speed else SPEED_CAL)
+    settings = {k: globals()[k] for k in CAL_KEYS}
+    settings["WEBAPP_SPEED_PCT"] = expected_webapp_speed(direction)
+    calibration_hint = "请准备匹配的 10% 速度标定" if low_speed else "先运行 python3 run_session.py speed-test"
     if not path.exists():
-        return None, f"还没有速度标定（{path}），先运行 python3 run_session.py speed-test"
+        return None, f"还没有速度标定（{path}），{calibration_hint}"
     cal = json.loads(path.read_text(encoding="utf-8"))
-    changed = [f"{k} {cal['settings'].get(k)} → {globals()[k]}" for k in CAL_KEYS
-               if cal["settings"].get(k) != globals()[k]]
+    changed = [f"{k} {cal['settings'].get(k)} → {value}" for k, value in settings.items()
+               if cal["settings"].get(k) != value]
     if changed:
-        return None, "speed-test 之后这些参数改过：" + "，".join(changed) + "，请重跑 speed-test"
+        return None, "速度标定参数不匹配：" + "，".join(changed) + f"，{calibration_hint}"
     m, acc = cal["model"], cal.get("accel") or {}
     # 加速度只用全速 speed-test 测的：控制器的加速度随速度变（10-14 实测 30 mm/s 时约 1.25 m/s²、100 mm/s 时 0.53 m/s²），
     # 降速测的不能外推到录制速度；不用时关节速度按全程匀速估（偏保守）
@@ -252,7 +293,8 @@ def report_move(seg: fm.Segment) -> None:
     if seg.log.get("pivot_dev_max_mm") is not None:
         parts.append(f"光心最大偏离 {seg.log['pivot_dev_max_mm']:.2f} mm")
     gap = m.get("max_gap_s") or 0.0
-    print(f"    {seg.name}：速度 {seg.percent:.2f}%，实测 " + ("，".join(parts) or "行程太短，没测速度")
+    speed_note = f"速度 {seg.percent:.2f}%" if seg.servo_path is None else "连续 ServoJ"
+    print(f"    {seg.name}：{speed_note}，实测 " + ("，".join(parts) or "行程太短，没测速度")
           + (f"（期间状态中断 {gap:.1f} s，用时不准）" if gap > 0.1 else ""), flush=True)
 
 
@@ -473,7 +515,8 @@ def waypoint_note(spec: hp.WaypointPath, side: int, segs: list[fm.Segment], f_t_
 def build_waypoint_recording(rpc, name: str, f_t_c: np.ndarray, model, limits):
     """路径表里的路径 name 的全部段。同步摆动往哪边由这里选（+1 优先），和机械臂当前位姿无关。不自动收缩：不通过就报问题，人工改路径表。
     返回 (段或 None, 路径说明, 写进 motion_log 的路径记录, 起点关节角, 问题列表)。"""
-    spec = hp.PATHS[name]
+    dev_diag = name == dd.NAME
+    spec = dd.SPEC if dev_diag else WAYPOINT_PATHS[name]
     start_flange = (fm.waypoint_pose(np.asarray(spec.reference_mm, dtype=float) / 1000.0, spec.start, spec.frame_yaw_deg)
                     @ np.linalg.inv(f_t_c))
     err, start_q = fm.inverse_kin(rpc, start_flange, spec.seed_in_base)
@@ -482,15 +525,20 @@ def build_waypoint_recording(rpc, name: str, f_t_c: np.ndarray, model, limits):
     if fl.config_of(start_q) != fl.config_of(spec.seed_in_base):
         return None, spec.description, None, None, [f"起点逆解的构型不对：{np.round(start_q, 1).tolist()}"]
     tried = []
-    for side in (+1, -1):
-        segs = fm.plan_waypoints(spec, f_t_c, motion_config(), side)
+    side_setting = fs.WIGGLE_SIDE if name == fs.NAME else spec.wiggle_side
+    sides = (side_setting,) if side_setting is not None else (+1, -1)
+    for side in sides:
+        cfg = motion_config()
+        if dev_diag:
+            cfg = dataclasses.replace(cfg, wiggle_deg_s=dd.WIGGLE_DEG_S)
+        segs = fs.plan(f_t_c, cfg) if name == fs.NAME else fm.plan_waypoints(spec, f_t_c, cfg, side)
         found = (fm.check_plan(rpc, segs, start_flange, start_q, f_t_c, limits[0], limits[1], MAX_JOINT_STEP_DEG,
                                MIN_CAMERA_Z_M, SINGULAR_MARGIN_DEG)
                  + fm.apply_speed(segs, model, 1.0) + fm.joint_speed_problems(segs, MAX_JOINT_SPEED_DEG_S, model))
         window, glass = window_note(segs, f_t_c)
         found += glass
         if not found:
-            record = {"path": name, "path_set": hp.PATH_SET, "description": spec.description,
+            record = {"path": name, "path_set": dd.PATH_SET if dev_diag else hp.PATH_SET, "description": spec.description,
                       "reference_mm": list(spec.reference_mm), "frame_yaw_deg": spec.frame_yaw_deg,
                       "seed_joints": list(spec.seed_in_base), "start_joints": start_q,
                       "wiggle_side": side, "wiggle_axis": spec.wiggle_axis, "correction_key": spec.correction_key,
@@ -519,6 +567,33 @@ def leg_summary(seg: fm.Segment) -> dict:
             "pivot_dev_max_mm": seg.log.get("pivot_dev_max_mm"), "overspeed": seg.log.get("overspeed"), "notes": notes}
 
 
+def emit_cue(event: str, message: str, segment: str | None = None) -> dict:
+    """记录 Box 发出提示的时刻，并通知终端和两个音频出口。"""
+    box_ns = time.time_ns()
+    print(f"\a\n{'=' * 28}\n>>> {message}\n{'=' * 28}", flush=True)
+    seconds, nanos = divmod(box_ns, 1_000_000_000)
+    try:
+        with p(CUE_LOG).open("a", encoding="utf-8") as stream:
+            stream.write(f"{seconds}.{nanos:09d} {event} {message}\n")
+    except OSError as exc:
+        print(f"提示音监听日志写入失败：{exc}", file=sys.stderr)
+    try:
+        subprocess.Popen(["paplay", str(CUE_SOUND_DIR / CUE_SOUNDS[event])],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        print(f"Box 播放提示音失败：{exc}", file=sys.stderr)
+    return {"event": event, "segment": segment, "box_realtime_ns": box_ns, "message": message}
+
+
+def cmd_cue_test() -> int:
+    """和现场人员一起确认三种提示。"""
+    for index, (event, message) in enumerate(S_PATH_CUES.values()):
+        if index:
+            time.sleep(2.5)
+        emit_cue(event, f"测试｜{message}")
+    return 0
+
+
 def confirm_plan(text: str, assume_yes: bool) -> None:
     """列出计划，等操作员输入 yes；没确认就抛 MotionAborted（还没有运动）。"""
     print(text)
@@ -539,6 +614,12 @@ def describe(segments: list[fm.Segment], pending: dict | None = None, totals: bo
     for s in segments:
         if s.kind == "hold":
             lines.append(f"  {s.name:<16} 静止 {s.duration_s:.1f} s")
+            continue
+        if s.servo_path is not None:
+            scan = s.log["forward_scan"]
+            lo, hi = scan["forward_range_mm"]
+            lines.append(f"  {s.name:<16} 前进与倒车累计 {scan['longitudinal_travel_mm']:.0f} mm，"
+                         f"纵向 {lo:+.0f}～{hi:+.0f} mm，偏航峰值 {s.expect_deg_s:.1f} °/s，约 {s.duration_s:.1f} s")
             continue
         x, y, z = s.flange[:3]
         head = f"  {s.name:<16} {'圆弧' if s.motion == 'C' else '移动'} {s.distance_mm:5.1f} mm / {s.angle_deg:4.1f}°，"
@@ -567,15 +648,20 @@ def cmd_plan(args, problems: list[str]) -> int:
         print(f"参数问题：{m}")
     f_t_c, _ = gt.load_handeye(p(HANDEYE))
     start = load_start()
-    names = args.names or list(hp.PATHS)
+    names = args.names or list(WAYPOINT_PATHS)
     unknown = [n for n in names if n not in RECORD_NAMES]
     if unknown:
         print(f"不认识的录制名：{unknown}（可选：{' '.join(RECORD_NAMES)}）")
         return 2
     marks = load_marks(f_t_c)
     print(f"路径组：路径表里的是 {hp.PATH_SET}，开工核对是 {PATH_SET}；相机 {CAMERA_FPS} fps，曝光 {EXPOSURE_US} μs，增益 {ANALOG_GAIN_MDB} mdB")
-    model, note = load_speed_model()
-    print(note if model else f"注意：{note}；下面没有速度百分比，时长按设计速度估算，关节速度按全程匀速（偏保守）")
+    profiles = {name: hp.LINEAR_50_NAME if name in LOW_SPEED_PATHS else None for name in names}
+    speed_models = {}
+    for profile in dict.fromkeys(profiles.values()):
+        model, note = load_speed_model(profile)
+        speed_models[profile] = model
+        print(f"WebApp {expected_webapp_speed(profile)}%：{note}" +
+              ("" if model else "；时长按设计速度估算，关节速度按全程匀速（偏保守）"))
     with tempfile.TemporaryDirectory() as tmp:
         rec = StateRecorder(tmp, ROBOT_IP)
         rec.start()
@@ -586,7 +672,8 @@ def cmd_plan(args, problems: list[str]) -> int:
             _, current_q, _ = current_pose(rec)
             print(f"机械臂现在：关节 {np.round(current_q, 1).tolist()}（{fl.describe_config(current_q)}）")
             for name in names:
-                waypoint = name in hp.PATHS
+                model = speed_models[profiles[name]]
+                waypoint = name in WAYPOINT_PATHS or name == dd.NAME
                 if waypoint:
                     segs, path_note, _, start_q, found = build_waypoint_recording(rpc, name, f_t_c, model, (lo, hi))
                 else:
@@ -597,7 +684,7 @@ def cmd_plan(args, problems: list[str]) -> int:
                     moved = config_problem(current_q, start_q)
                     found = ([moved] if moved else []) + check_segments(rec, rpc, segs, f_t_c, model, args.scale,
                                                                         (lo, hi), waypoint) + glass
-                print(f"\n=== {name}：{'通过' if not found else '有问题'}")
+                print(f"\n=== {name}：{'通过' if not found else '有问题'}（WebApp {expected_webapp_speed(name)}%）")
                 for text in (path_note, note):
                     if text:
                         print("  " + text.replace("\n", "\n  "))
@@ -675,25 +762,30 @@ def zed_failure(info: dict | None, data_dir: Path) -> str | None:
 
 
 def cmd_motion(args, direction: str) -> int:
+    now = dt.datetime.now()
+    if now.year < 2000:
+        print(f"Box 系统时钟异常（{now:%Y-%m-%d %H:%M:%S}），请先校时后重新录制")
+        return 1
     busy = camera_users()
     if busy:
         print("相机正被占用，先关掉这些程序：\n  " + "\n  ".join(busy))
         return 1
-    waypoint = direction in hp.PATHS
-    group = hp.PATH_SET if waypoint else PATH_SET
+    dev_diag = direction == dd.NAME
+    waypoint = direction in WAYPOINT_PATHS or dev_diag
+    group = dd.PATH_SET if dev_diag else (hp.PATH_SET if waypoint else PATH_SET)
     f_t_c, handeye = gt.load_handeye(p(HANDEYE))
     start = load_start()
-    model, note = load_speed_model()
+    model, note = load_speed_model(direction)
     if model is None:
         print(note)
         return 1
-    root = p(SESSIONS_DIR)
+    root = p(DEV_DIAG_SESSIONS_DIR if dev_diag else SESSIONS_DIR)
     root.mkdir(parents=True, exist_ok=True)
     free_gb = shutil.disk_usage(root).free / 1e9
     if free_gb < MIN_FREE_GB:
         print(f"磁盘只剩 {free_gb:.1f} GB，少于 MIN_FREE_GB={MIN_FREE_GB}")
         return 1
-    session_dir = root / (f"{dt.datetime.now():%Y%m%d_%H%M%S}_{direction}" + (f"_{args.tag}" if args.tag else ""))
+    session_dir = root / (f"{now:%Y%m%d_%H%M%S}_{direction}" + (f"_{args.tag}" if args.tag else ""))
     session_dir.mkdir()
     data_dir = session_dir / "save_data"
     global HANGUP_LOG
@@ -702,9 +794,20 @@ def cmd_motion(args, direction: str) -> int:
     rec = StateRecorder(data_dir, ROBOT_IP)
     zed = ZedRecord(p(ZED_RECORD), session_dir, EXPOSURE_US, ANALOG_GAIN_MDB, CAMERA_FPS)
     error, ran, segs, mark_path, waypoint_path = None, False, [], None, None
+    cues = PAIRED_CUES[direction] if getattr(args, "cue", False) else {}
+    cue_events = []
+
+    def scan_cue(mark):
+        if mark["name"] in cues:
+            cue_events.append({**emit_cue(*cues[mark["name"]], segment="leg_1"),
+                               "milestone": mark["name"], "forward_mm": mark["forward_mm"]})
+
     try:
         rec.start()                              # 连不上 20004 或此时 Ctrl+C：照样走到下面的收尾，删掉空目录
         rpc = rec.open_rpc()
+        if direction == fs.NAME and not all(callable(getattr(rpc, method, None))
+                                            for method in ("ServoMoveStart", "ServoJ", "ServoMoveEnd")):
+            raise fm.MotionAborted("本机 FAIRINO SDK 缺少 ServoJ 连续伺服接口，没有运动")
         runner = fm.MotionRunner(rec, rpc, ACCEL_PCT)
         runner.precheck()
         lo, hi, _ = joint_limits(rpc)
@@ -718,6 +821,8 @@ def cmd_motion(args, direction: str) -> int:
             raise fm.MotionAborted("路径没定下来，没有运动：\n" + (path_note + "\n" if path_note else "")
                                    + "\n".join(f"  {m}" for m in found))
         segs = built
+        if cues and direction != fs.NAME and [seg.name for seg in segs if seg.recorded and seg.name in cues] != list(cues):
+            raise fm.MotionAborted(f"{direction} 路径缺少人员提示段或段序不符，没有运动")
         pose, found = ("", []) if waypoint else pose_note(direction, segs, start["camera"], f_t_c)
         moved = config_problem(current_pose(rec)[1], start_q)
         found = ([moved] if moved else []) + check_segments(rec, rpc, segs, f_t_c, model, args.scale, limits, waypoint) + found
@@ -727,9 +832,13 @@ def cmd_motion(args, direction: str) -> int:
                                       if any(m.startswith("goto_start") for m in found) else ""))
         header = (f"{direction}：速度比例 {args.scale}，路径组 {group}"
                   f"，{CAMERA_FPS} fps，曝光 {EXPOSURE_US} μs，增益 {ANALOG_GAIN_MDB} mdB"
-                  f"\n{note}；WebApp 速度百分比应为 {WEBAPP_SPEED_PCT}%"
+                  f"\n{note}；WebApp 速度百分比应为 {expected_webapp_speed(direction)}%"
                   + (f"\n{path_note}" if path_note else "")
                   + (f"\n{pose}" if pose else ""))
+        if cues:
+            header += ("\n有人经过：先确认画面内的行走路线始终在机械臂运动范围之外，"
+                       "两次同步摆动时都留在画面外。\n"
+                       + "\n".join(f"  {name} · {message}" for name, (_, message) in cues.items()))
         confirm_plan(header + "\n" + describe(segs), args.yes)
         ran = True
         runner.run(segs[0])                      # 从当前位姿移到录制起点（相机还没开始录）
@@ -738,7 +847,12 @@ def cmd_motion(args, direction: str) -> int:
         zed.wait_grabbing(30.0)
         for seg in segs[1:]:
             print(f"[{seg.name}]", flush=True)
-            runner.run(seg)
+            if seg.name in cues:
+                cue_events.append(emit_cue(*cues[seg.name], segment=seg.name))
+            if seg.servo_path is not None and cues:
+                runner.run(seg, on_milestone=scan_cue)
+            else:
+                runner.run(seg)
             if seg.kind == "move":
                 report_move(seg)
     except BaseException as exc:  # noqa: BLE001 - 包括 Ctrl+C：先停机械臂，再收尾
@@ -760,6 +874,9 @@ def cmd_motion(args, direction: str) -> int:
     zed_error = zed_failure(zed.info, data_dir)
     parameters = {k: globals()[k] for k in [*RANGES, "JOINT_MIN_DEG", "JOINT_MAX_DEG", "GLASS_REGIONS", "PATH_SET"]}
     parameters["PATH_SET"] = group
+    parameters["WEBAPP_SPEED_PCT"] = expected_webapp_speed(direction)
+    if dev_diag:
+        parameters["WIGGLE_DEG_S"] = dd.WIGGLE_DEG_S
     if waypoint:
         parameters["GLASS_REGIONS"] = (HOLDOUT_WINDOW or {}).get("regions")
         waypoint_path["legs"] = [leg_summary(s) for s in segs if s.name.startswith("leg_")]
@@ -777,6 +894,16 @@ def cmd_motion(args, direction: str) -> int:
         "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "paths_sha256": hashlib.sha256(Path(hp.__file__).read_bytes()).hexdigest(),
     }
+    scene = getattr(args, "scene", None)
+    if scene:
+        log["scene"] = scene
+        log["people_expected"] = bool(cues)
+    if cues:
+        log["cue_events"] = cue_events
+    if direction == fs.NAME:
+        log["forward_scan_sha256"] = hashlib.sha256(Path(fs.__file__).read_bytes()).hexdigest()
+    if dev_diag:
+        log["dev_diag_paths_sha256"] = hashlib.sha256(Path(dd.__file__).read_bytes()).hexdigest()
     translate = next((s for s in segs if s.name == "translate"), None)
     if translate is not None and error is None:
         log["translate_speed"] = translate_summary(translate, args.scale)
@@ -995,8 +1122,11 @@ def main(argv=None) -> int:
     plan = sub.add_parser("plan")
     plan.add_argument("names", nargs="*", help="要检查的录制，默认全部 holdout1 路径；可选 " + " ".join(RECORD_NAMES))
     sub.add_parser("speed-test")
+    sub.add_parser("cue-test")
     record = sub.add_parser("record")
     record.add_argument("direction", choices=RECORD_NAMES, metavar="名称", help=" ".join(RECORD_NAMES))
+    record.add_argument("--cue", action="store_true", help="配对录制中提示人员经过，并记录提示时刻")
+    record.add_argument("--scene", help="配对场景名，自动加 -static 或 -people")
     warmup = sub.add_parser("warmup")
     warmup.add_argument("path", choices=list(hp.PATHS), metavar="路径", help=" ".join(hp.PATHS))
     warmup.add_argument("--minutes", type=float, default=30.0, help="预热时长（分钟，1–120），默认 30")
@@ -1011,6 +1141,25 @@ def main(argv=None) -> int:
         parser.error("--minutes 必须在 1–120 之间")
     if args.tag and not re.fullmatch(r"[A-Za-z0-9-]{1,20}", args.tag):
         parser.error("--tag 只能用字母、数字和 -，最多 20 个字符")
+    if args.command == "cue-test":
+        return cmd_cue_test()
+    if args.command == "record" and args.scene is not None:
+        if args.direction not in PAIRED_CUES or args.tag:
+            parser.error(f"--scene 只用于 {', '.join(PAIRED_CUES)}，不能同时指定 --tag")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,12}", args.scene):
+            parser.error("--scene 须以字母或数字开头，只能用字母、数字和 -，最多 13 个字符")
+        args.tag = f"{args.scene}-{'people' if args.cue else 'static'}"
+    elif args.command == "record" and args.cue:
+        if args.direction in PAIRED_CUES and args.direction != "s_path":
+            parser.error(f"{args.direction} --cue 需要指定 --scene")
+        if args.direction != "s_path" or args.tag not in ("", PEOPLE_TAG):
+            parser.error(f"--cue 用于 s_path，自定义场景请指定 --scene，默认标签为 {PEOPLE_TAG}")
+        args.scene, args.tag = "sceneA", PEOPLE_TAG
+    elif args.command == "record" and args.tag.endswith("-people"):
+        parser.error("有人标签需要 --cue，自定义场景请指定 --scene")
+    if args.command == "record" and args.cue:
+        if args.yes:
+            parser.error("有人经过的录制需要现场确认，请去掉 --yes")
     signal.signal(signal.SIGHUP, _on_hangup)
     signal.signal(signal.SIGTERM, _on_hangup)
     problems = parameter_problems()

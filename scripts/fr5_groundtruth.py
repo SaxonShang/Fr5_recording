@@ -96,7 +96,7 @@ END_POSE_CORRECTION = {
 
 # holdout1（多段路径）：Δt 只用两段同步摆动估（主体转动会把 Δt 带偏 0.5–3.1 ms）；不用行程、转角系数和端点修正，
 # 改按路径点修正。修正表 waypoint_corrections.json 由 end_pose_fit.py --write 生成，放在本文件旁边。
-WIGGLE_ONLY_PATH_SETS = {"holdout1"}
+WIGGLE_ONLY_PATH_SETS = {"holdout1", "dev_diag"}
 WIGGLE_WINDOW_MARGIN_MS = 400.0      # 同步摆动段前后各放宽这么多
 WAYPOINT_CORRECTIONS = Path(__file__).resolve().parent / "waypoint_corrections.json"
 WAYPOINT_SOURCE = "waypoint_corrections.json"

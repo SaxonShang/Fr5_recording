@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
@@ -447,6 +448,136 @@ std::unique_ptr<sl::Camera> init_zedx() {
   return zed;
 }
 
+// Keep the normal camera stream open throughout the pilot, warm-up and hour.
+// The caller creates start_60min after inspecting the pilot and temperature.
+int record_static_imu(const fs::path& output_dir) {
+  constexpr uint64_t kHourNs = 3600ULL * 1000000000ULL;
+  const auto start_request = output_dir / "start_60min";
+  const auto pilot_path = output_dir / "pilot.csv";
+  const auto hour_path = output_dir / "zed_imu.csv";
+  if (!fs::is_directory(output_dir) || fs::exists(start_request) ||
+      fs::exists(pilot_path) || fs::exists(hour_path)) {
+    log_line("静置 IMU 需要一个新的输出目录。");
+    return 1;
+  }
+
+  auto zed = init_zedx();
+  if (!zed) {
+    return 1;
+  }
+  log_line("ZED 序列号: " +
+           std::to_string(zed->getCameraInformation().serial_number));
+
+  std::ofstream csv;
+  const auto open_csv = [&csv](const fs::path& path) {
+    if (csv.is_open()) {
+      csv.close();
+      if (!csv) {
+        return false;
+      }
+    }
+    csv.open(path);
+    csv << "zed_imu_timestamp_ns,ax,ay,az,gx,gy,gz,temperature_c\n"
+        << std::fixed << std::setprecision(8);
+    return csv.good();
+  };
+  if (!open_csv(pilot_path)) {
+    log_line("无法写入 " + pilot_path.string());
+    return 1;
+  }
+  log_line("静置 IMU 试录开始。");
+
+  sl::RuntimeParameters runtime;
+  runtime.enable_depth = false;
+  std::vector<sl::SensorsData> batch;
+  auto last_sample_at = SteadyClock::now();
+  auto next_control_check = last_sample_at;
+  const auto warmup_deadline = last_sample_at + std::chrono::hours(1);
+  uint64_t last_ns = 0;
+  uint64_t first_hour_ns = 0;
+  bool recording_hour = false;
+  using TempLocation = sl::SensorsData::TemperatureData::SENSOR_LOCATION;
+
+  while (g_running.load()) {
+    if (zed->grab(runtime) == sl::ERROR_CODE::SUCCESS) {
+      batch.clear();
+      if (zed->getSensorsDataBatch(batch) == sl::ERROR_CODE::SUCCESS) {
+        for (const auto& sample : batch) {
+          const auto& imu = sample.imu;
+          if (!imu.is_available) {
+            continue;
+          }
+          const uint64_t ns = imu.timestamp.getNanoseconds();
+          if (ns == last_ns) {
+            continue;
+          }
+          if (ns < last_ns) {
+            log_line("静置 IMU 设备时间戳倒退。");
+            return 1;
+          }
+          last_ns = ns;
+          last_sample_at = SteadyClock::now();
+          const auto& a = imu.linear_acceleration;
+          const auto& g = imu.angular_velocity;
+          csv << ns << ',' << a.x << ',' << a.y << ',' << a.z << ','
+              << g.x << ',' << g.y << ',' << g.z << ',';
+          const auto& temperatures = sample.temperature.temperature_map;
+          const auto temperature = temperatures.find(TempLocation::IMU);
+          if (temperature != temperatures.end() && std::isfinite(temperature->second)) {
+            csv << temperature->second;
+          }
+          csv << '\n';
+
+          if (recording_hour) {
+            if (first_hour_ns == 0) {
+              first_hour_ns = ns;
+            }
+            if (ns - first_hour_ns >= kHourNs) {
+              csv.close();
+              if (!csv) {
+                log_line("静置 IMU CSV 写入失败。");
+                return 1;
+              }
+              log_line("静置 IMU 已录满 3600 秒设备时间。");
+              return 0;
+            }
+          }
+        }
+      }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const auto now = SteadyClock::now();
+    if (now - last_sample_at > std::chrono::seconds(10)) {
+      log_line("静置 IMU 连续 10 秒没有新样本。");
+      return 1;
+    }
+    if (now < next_control_check) {
+      continue;
+    }
+    next_control_check = now + std::chrono::seconds(1);
+    csv.flush();
+    if (!csv) {
+      log_line("静置 IMU CSV 写入失败。");
+      return 1;
+    }
+    if (!recording_hour && fs::exists(start_request)) {
+      if (!open_csv(hour_path)) {
+        log_line("无法写入 " + hour_path.string());
+        return 1;
+      }
+      recording_hour = true;
+      log_line("静置 IMU 正式录制开始。");
+    } else if (!recording_hour && now >= warmup_deadline) {
+      log_line("未收到正式录制指令，静置 IMU 试录结束。");
+      return 1;
+    }
+  }
+  log_line("静置 IMU 收到停止指令。");
+  return 1;
+}
+
 // ============================================================
 // 抓图线程：grab 图像 + getSensorsDataBatch IMU，原样入队
 // ============================================================
@@ -806,9 +937,12 @@ static bool parse_int_arg(const char* text, int lo, int hi, int* out) {
 }
 
 int main(int argc, char** argv) {
+  std::optional<fs::path> static_imu_dir;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg == "--exposure-us" && i + 1 < argc &&
+    if (arg == "--imu-only" && i + 1 < argc) {
+      static_imu_dir = fs::path(argv[++i]);
+    } else if (arg == "--exposure-us" && i + 1 < argc &&
         parse_int_arg(argv[i + 1], 100, 60000, &g_exposure_us)) {
       ++i;
     } else if (arg == "--analog-gain-mdb" && i + 1 < argc &&
@@ -820,7 +954,7 @@ int main(int argc, char** argv) {
       ++i;
     } else {
       std::cerr << "用法: " << argv[0]
-                << " [--exposure-us 100..60000] [--analog-gain-mdb 1000..16000] [--fps 15|30|60]\n"
+                << " [--imu-only OUTPUT_DIR] [--exposure-us 100..60000] [--analog-gain-mdb 1000..16000] [--fps 15|30|60]\n"
                 << "默认: --exposure-us " << kDefaultExposureUs
                 << " --analog-gain-mdb " << kDefaultAnalogGainMdB
                 << " --fps " << kDefaultCameraFps << std::endl;
@@ -830,6 +964,9 @@ int main(int argc, char** argv) {
   try_avoid_last_cpu("主线程");
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  if (static_imu_dir) {
+    return record_static_imu(*static_imu_dir);
+  }
 
   log_line("===== zed_record：只录 ZED 双目 + 机身 IMU（SDK 自由运行） =====");
 

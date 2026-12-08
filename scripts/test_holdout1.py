@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import csv
 import dataclasses
+import datetime as dt
 import io
 import json
 import math
@@ -23,6 +24,7 @@ import numpy as np
 import fr5_groundtruth as gt
 import fr5_kin
 import fr5_motion as fm
+import forward_scan as fs
 import holdout1_paths as hp
 import make_conditions as mc
 import startup_checks as sc
@@ -108,6 +110,125 @@ class PathTableTest(unittest.TestCase):
         self.assertEqual([leg.rate_deg_s for leg in fast.legs], [35.0] * 9 + [15.0] * 9)
         self.assertLessEqual(a.hold_before_s, 7.0)
         self.assertIsNone(a.correction_key)
+
+
+class ForwardScanTest(unittest.TestCase):
+    def test_pose_profile_and_controller_plan(self):
+        previous = (0.0, 0.0)
+        for phase in fs.PHASES:
+            np.testing.assert_allclose(phase.motion_at(0.0), previous, atol=1e-9)
+            np.testing.assert_allclose(phase.motion_at(phase.duration_s), phase.points[-1], atol=1e-9)
+            previous = phase.points[-1]
+        segs = fs.plan(F_T_C, CFG)
+        body, = [s for s in segs if s.name.startswith("leg_")]
+        cams = body.servo_path.flanges @ F_T_C
+        start = fm.waypoint_pose(np.array(hp.S_PATH.reference_mm) / 1000.0, hp.S_PATH.start, hp.S_PATH.frame_yaw_deg)
+        np.testing.assert_allclose(cams[0], start, atol=1e-9)
+        np.testing.assert_allclose(cams[-1], start, atol=1e-9)
+        progress = (cams[:, :3, 3] - start[:3, 3]) @ start[:3, 2]
+        np.testing.assert_allclose(cams[:, :3, 3] - start[:3, 3], progress[:, None] * start[:3, 2], atol=1e-9)
+        self.assertAlmostEqual(progress.min(), -0.18, places=5)
+        self.assertAlmostEqual(progress.max(), 0.42, places=5)
+        self.assertAlmostEqual(np.abs(np.diff(progress)).sum(), 2.48, places=4)
+        travel = np.array([b.points[-1][0] - b.points[0][0] for b in fs.PHASES])
+        self.assertEqual(((travel > 0).sum(), (travel < 0).sum(), (travel == 0).sum()), (3, 3, 1))
+        flange, q = start_of(fs.SPEC)
+        self.assertEqual(fm.check_plan(fr5_kin.OfflineRPC(), segs, flange, q, F_T_C, *LIMITS, 5.0, 0.18, 5.0), [])
+        np.testing.assert_allclose(body.servo_path.joints[0], q, atol=1e-7)
+        for scale in (1.0, 0.5, 0.2):
+            self.assertEqual(fm.apply_speed(segs, MODEL, scale), [])
+            self.assertEqual(fm.joint_speed_problems(segs, 150.0, MODEL), [])
+            self.assertAlmostEqual(body.duration_s, fs.DURATION_S / scale)
+            self.assertAlmostEqual(body.expect_deg_s, 37.5 * scale, delta=scale)
+            self.assertAlmostEqual(body.log["max_joint_speed_deg_s"], 48.1 * scale, delta=scale)
+
+    def test_marks_fire_in_order_on_the_intended_pass(self):
+        pending = iter(fs.MILESTONES)
+        mark = next(pending, None)
+        times = {}
+        previous_mm = 0.0
+        for t in np.linspace(0, fs.DURATION_S, 1600):
+            current_mm, _ = fs.motion_at(t)
+            while mark is not None and mark.crossed(previous_mm, current_mm):
+                times[mark.name] = t
+                mark = next(pending, None)
+            previous_mm = current_mm
+        self.assertIsNone(mark)
+        self.assertGreater(times["reverse_far"], fs.PHASES[0].duration_s)
+        crossing_start = sum(phase.duration_s for phase in fs.PHASES[:2])
+        crossing_end = crossing_start + fs.PHASES[2].duration_s
+        self.assertLess(crossing_start, times["crossing_go"])
+        self.assertLess(times["crossing_go"], times["crossing_leave"])
+        self.assertLess(times["crossing_leave"], crossing_end)
+
+    def test_servo_stream_stops_at_first_error_and_ends_mode(self):
+        now = [0.0]
+
+        def wait(seconds):
+            now[0] += seconds
+            return False
+
+        for fail in (False, True):
+            rpc = mock.Mock()
+            rpc.ServoMoveStart.return_value = rpc.ServoMoveEnd.return_value = 0
+            rpc.ServoJ.side_effect = [0, 17] if fail else None
+            rpc.ServoJ.return_value = 0
+            rec = types.SimpleNamespace(latest_monotonic=None)
+            runner = fm.MotionRunner(rec, rpc, 100)
+            body = fm.Segment("leg_1", "move", duration_s=0.024, motion="J",
+                              servo_path=fm.ServoPath(np.empty((2, 4, 4)), 0.024,
+                                                      joints=[[0.0]*6, [0.6]*6]), log={"servoj": {}})
+            cancel = types.SimpleNamespace(is_set=lambda: False, wait=wait)
+            with mock.patch.object(fm.time, "monotonic", side_effect=lambda: now[0]), mock.patch.object(runner, "state_age", return_value=0.0):
+                if fail:
+                    with self.assertRaisesRegex(fm.MotionAborted, "第 2 点返回错误码 17"):
+                        runner._servo_commands(rpc, body, cancel, [now[0]])
+                    self.assertEqual(rpc.ServoJ.call_count, 2)
+                else:
+                    self.assertEqual(runner._servo_commands(rpc, body, cancel, [now[0]]), 0)
+                    np.testing.assert_allclose(rpc.ServoJ.call_args_list[0].args[0], [0.0]*6)
+                    np.testing.assert_allclose(rpc.ServoJ.call_args_list[-1].args[0], [0.6]*6)
+            self.assertEqual(rpc.method_calls[0], mock.call.ServoMoveStart())
+            self.assertEqual(rpc.method_calls[-1], mock.call.ServoMoveEnd())
+
+    def test_servo_isolated_delay_recovers_without_skipping_and_sustained_delay_aborts(self):
+        for delays, error, sent in (([0.0246], None, 17), ([0.050], "指令超期", 1),
+                                    ([0.0246] * 4, "延迟过密", 4)):
+            with self.subTest(delays=delays):
+                clock = [0.0]
+                extra_wait = iter([0.0, *delays])
+
+                def wait(seconds):
+                    clock[0] += seconds + next(extra_wait, 0.0)
+                    return False
+
+                rpc = mock.Mock()
+                rpc.ServoMoveStart.return_value = rpc.ServoMoveEnd.return_value = rpc.ServoJ.return_value = 0
+                runner = fm.MotionRunner(types.SimpleNamespace(latest_monotonic=None), rpc, 100)
+                body = fm.Segment("leg_1", "move", duration_s=0.024, motion="J",
+                                  servo_path=fm.ServoPath(np.empty((2, 4, 4)), 0.024,
+                                                          joints=[[0.0] * 6, [0.6] * 6]), log={"servoj": {}})
+                cancel = types.SimpleNamespace(is_set=lambda: False, wait=wait)
+                with mock.patch.object(fm.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(runner, "state_age", return_value=0.0):
+                    if error:
+                        with self.assertRaisesRegex(fm.MotionAborted, error):
+                            runner._servo_commands(rpc, body, cancel, [0.0])
+                    else:
+                        self.assertEqual(runner._servo_commands(rpc, body, cancel, [0.0]), 0)
+                        self.assertAlmostEqual(body.log["servoj"]["max_gap_ms"], 32.6)
+                        self.assertEqual(body.log["servoj"]["late_gaps"], 1)
+                        np.testing.assert_allclose([call.args[0][0] for call in rpc.ServoJ.call_args_list[:4]],
+                                                   [0.0, 0.2, 0.4, 0.6])
+                self.assertEqual(body.log["servoj"]["sent"], sent)
+                rpc.ServoMoveEnd.assert_called_once_with()
+
+    def test_bad_box_clock_is_detected_before_opening_camera_or_controller(self):
+        rs = import_run_session()
+        clock = types.SimpleNamespace(datetime=types.SimpleNamespace(now=lambda: dt.datetime(1970, 1, 1)))
+        with mock.patch.object(rs, "dt", clock), mock.patch.object(rs, "camera_users") as camera, contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(rs.cmd_motion(types.SimpleNamespace(), fs.NAME), 1)
+        camera.assert_not_called()
+        self.assertIn("Box 系统时钟异常", log.getvalue())
 
 
 class WaypointPlanTest(unittest.TestCase):
@@ -548,6 +669,56 @@ class ConditionsTest(unittest.TestCase):
 
 
 class RunSessionTest(unittest.TestCase):
+    def test_linear_50_plan_and_low_speed_calibration(self):
+        rs = import_run_session()
+        with tempfile.TemporaryDirectory() as tmp:
+            low_path = Path(tmp) / "speed_calibration_10.json"
+            high_path = Path(tmp) / "speed_calibration.json"
+            for path, pct, mm_s, deg_s in ((low_path, 10, 1.000578, 0.347288), (high_path, 60, 5.96, 2.152)):
+                path.write_text(json.dumps({"created": "test", "settings": {"WEBAPP_SPEED_PCT": pct,
+                                "ACCEL_PCT": rs.ACCEL_PCT, "WIGGLE_DEG": rs.WIGGLE_DEG},
+                                "model": {"mm_s_per_pct": mm_s, "wiggle_deg_s_per_pct": deg_s, "ramp_s": 0.21}}),
+                                encoding="utf-8")
+            with mock.patch.multiple(rs, SPEED_CAL=str(high_path), SPEED_CAL_10=str(low_path)):
+                model, _ = rs.load_speed_model(hp.LINEAR_50_NAME)
+                self.assertEqual(rs.load_speed_model(rs.dd.NAME)[0], model)
+                self.assertEqual(rs.load_speed_model("s_path")[0].mm_s_per_pct, 5.96)
+                low_path.write_bytes(high_path.read_bytes())
+                self.assertIsNone(rs.load_speed_model(hp.LINEAR_50_NAME)[0])
+        segs, _, record, _, problems = rs.build_waypoint_recording(fr5_kin.OfflineRPC(), hp.LINEAR_50_NAME, F_T_C, model, LIMITS)
+        self.assertEqual(problems, [])
+        self.assertEqual(record["wiggle_side"], -1)
+        segments = {seg.name: seg for seg in segs}
+        self.assertEqual([segments[k].duration_s for k in ("hold_before", "hold_after")], [5.0, 5.0])
+        start, main = segments["goto_start"].camera, segments["leg_1"]
+        np.testing.assert_allclose(main.camera[:3, :3], start[:3, :3], atol=1e-9)
+        np.testing.assert_allclose(main.camera[:3, 3] - start[:3, 3], 0.4 * start[:3, 2], atol=1e-9)
+        self.assertAlmostEqual(main.expect_mm_s, 50.0)
+        self.assertAlmostEqual(main.percent, 49.97, places=2)
+        self.assertEqual([s.name for s in segs if s.name in rs.LINEAR_50_CUES], ["hold_before", "leg_1", "hold_after"])
+
+    def test_dev_diag_zupt_a_repeats_and_returns(self):
+        rs = self.rs
+        model = fm.SpeedModel(1.000578, 0.347288, 0.21, True)
+        segs, _, record, _, problems = rs.build_waypoint_recording(
+            fr5_kin.OfflineRPC(), rs.dd.NAME, F_T_C, model, LIMITS
+        )
+        self.assertEqual(problems, [])
+        self.assertEqual(record["path_set"], "dev_diag")
+        self.assertEqual(rs.expected_webapp_speed(rs.dd.NAME), 10)
+        self.assertNotIn(rs.dd.NAME, rs.WAYPOINT_PATHS)
+        start = segs[0].camera
+        legs = [seg for seg in segs if seg.name.startswith("leg_")]
+        self.assertEqual([seg.speed_mm_s for seg in legs], [10, 50, 30, 50] * 3)
+        for out, back in zip(legs[::2], legs[1::2]):
+            np.testing.assert_allclose(out.camera[:3, 3] - start[:3, 3], 0.15 * start[:3, 2], atol=1e-9)
+            np.testing.assert_allclose(out.camera[:3, :3], start[:3, :3], atol=1e-9)
+            np.testing.assert_allclose(back.camera, start, atol=1e-9)
+        holds = [seg for seg in segs if seg.name.startswith("wp_") or seg.name in ("hold_before", "hold_after")]
+        self.assertEqual([seg.duration_s for seg in holds], [3.0] * 13)
+        wiggles = [seg for seg in segs if seg.name.startswith("wiggle_")]
+        self.assertEqual([seg.rate_deg_s for seg in wiggles], [25.0] * 8)
+
     @classmethod
     def setUpClass(cls):
         cls.rs = import_run_session()
@@ -626,6 +797,77 @@ class RunSessionTest(unittest.TestCase):
         self.assertIn("leg_1", text)
         self.assertIn("没有确认", text)
         self.assertEqual(list(Path(self.rs.SESSIONS_DIR).iterdir()), [])
+
+    def test_scene_a_cues_follow_recorded_segments_and_survive_abort(self):
+        for abort_at, expected in ((None, ["ready", "go", "leave"]), ("leg_5", ["ready", "go"])):
+            with self.subTest(abort_at=abort_at), tempfile.TemporaryDirectory() as tmp:
+                self.park("s_path")
+                rs = self.rs
+                cue_log = Path(tmp) / "cue_events.log"
+                ran = []
+
+                def run(seg):
+                    ran.append(seg.name)
+                    seg.log["start_box_ns"] = rs.time.time_ns()
+                    if seg.name == abort_at:
+                        raise fm.MotionAborted("测试中止")
+                    seg.log["end_box_ns"] = rs.time.time_ns()
+
+                with mock.patch.object(rs, "CUE_LOG", str(cue_log)), mock.patch.object(rs, "SESSIONS_DIR", tmp), \
+                        mock.patch.object(rs.subprocess, "Popen") as play, mock.patch.object(rs, "ZedRecord") as zed, \
+                        mock.patch.object(fm.MotionRunner, "run", side_effect=run), \
+                        mock.patch.object(fm, "emergency_stop") as stop, mock.patch("builtins.input", return_value="yes"):
+                    zed.return_value.info = {}
+                    zed.return_value.start.side_effect = lambda: (zed.call_args.args[1] / "save_data").mkdir()
+                    args = argparse.Namespace(scale=1.0, yes=False, tag="sceneNew-people", cue=True, scene="sceneNew")
+                    code, output = self.run_cmd(rs.cmd_motion, args, "s_path")
+                self.assertEqual(code, int(abort_at is not None), output)
+                self.assertEqual(stop.call_count, int(abort_at is not None))
+                log_path, = Path(tmp).glob("*/save_data/motion_log.json")
+                log = json.loads(log_path.read_text(encoding="utf-8"))
+                self.assertEqual(log["scene"], "sceneNew")
+                self.assertIs(log["people_expected"], True)
+                events = log["cue_events"]
+                self.assertEqual([event["event"] for event in events], expected)
+                self.assertEqual([event["segment"] for event in events], ["hold_before", "leg_4", "leg_9"][:len(expected)])
+                self.assertEqual(play.call_count, len(expected))
+                segments = {seg["name"]: seg for seg in log["segments"]}
+                for event, line in zip(events, cue_log.read_text(encoding="utf-8").splitlines(), strict=True):
+                    timestamp, kind, message = line.split(" ", 2)
+                    self.assertEqual(int(timestamp.replace(".", "")), event["box_realtime_ns"])
+                    self.assertEqual((kind, message), (event["event"], event["message"]))
+                    self.assertLessEqual(event["box_realtime_ns"], segments[event["segment"]]["start_box_ns"])
+                self.assertLessEqual(segments["wiggle_start_4"]["end_box_ns"], events[0]["box_realtime_ns"])
+                if abort_at is None:
+                    self.assertLessEqual(events[-1]["box_realtime_ns"], segments["wiggle_end_1"]["start_box_ns"])
+                    self.assertEqual(ran, [seg["name"] for seg in log["segments"]])
+
+    def test_cue_cli_limits_scene_and_requires_confirmation(self):
+        rs = self.rs
+        with mock.patch.object(rs.signal, "SIGHUP", create=True), mock.patch.object(rs.signal, "signal"), \
+                mock.patch.object(rs, "parameter_problems", return_value=[]), \
+                mock.patch.object(rs, "cmd_motion", return_value=0) as record, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rs.main(["record", "s_path", "--cue"]), 0)
+            args, direction = record.call_args.args
+            self.assertEqual((args.tag, direction), ("sceneA-people", "s_path"))
+            for flags, tag in (([], "sceneNew-static"), (["--cue"], "sceneNew-people")):
+                self.assertEqual(rs.main(["record", "s_path", "--scene", "sceneNew", *flags]), 0)
+                args, direction = record.call_args.args
+                self.assertEqual((args.scene, args.tag, direction), ("sceneNew", tag, "s_path"))
+            for flags, tag in (([], "scanPair-static"), (["--cue"], "scanPair-people")):
+                self.assertEqual(rs.main(["record", hp.LINEAR_50_NAME, "--scene", "scanPair", *flags]), 0)
+                args, direction = record.call_args.args
+                self.assertEqual((args.scene, args.tag, direction), ("scanPair", tag, hp.LINEAR_50_NAME))
+            record.reset_mock()
+            for cli in (["roll_bidir", "--cue"], ["s_path", "--cue", "--tag", "sceneB"],
+                        [hp.LINEAR_50_NAME, "--cue"], [hp.LINEAR_50_NAME, "--scene", "scanPair", "--cue", "--yes"],
+                        ["s_path", "--cue", "--yes"], ["s_path", "--tag", "sceneA-people"],
+                        ["roll_bidir", "--scene", "sceneNew"], ["s_path", "--scene", "sceneNew", "--tag", "board"],
+                        ["s_path", "--scene", "sceneNew-TooLong"], ["s_path", "--scene", "sceneNew", "--cue", "--yes"]):
+                with self.subTest(cli=cli), self.assertRaises(SystemExit) as cm:
+                    rs.main(["record", *cli])
+                self.assertEqual(cm.exception.code, 2)
+            record.assert_not_called()
 
     def test_record_cleans_up_when_state_stream_fails(self):
         """连不上机械臂状态（或启动时 Ctrl+C）：报错退出，不留空的录制目录。"""

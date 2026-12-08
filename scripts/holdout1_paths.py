@@ -12,7 +12,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import cos, radians, sin
 
 PATH_SET = "holdout1"
 # 录制方向：路径坐标系相对基坐标系绕 z 转的角度 °。底座搬动后，2026-11-09 定以机械臂当时的朝向为前方（相机朝向基坐标 175.5°），
@@ -56,6 +57,7 @@ class WaypointPath:
     hold_after_s: float = 3.0
     board: str = ""           # 带板录制时标定板放哪里（plan 打印）
     frame_yaw_deg: float = FRAME_YAW_DEG
+    wiggle_side: int | None = None  # +1 左、-1 右、None 由 plan 选择
 
     @property
     def seed_in_base(self) -> tuple:
@@ -132,6 +134,18 @@ S_PATH = WaypointPath(
     description="S 形折线 12 段：MoveL，法兰 0.30 m/s，每段转动不超过 50 °/s，每点停 1 s",
     reference_mm=S_REF, seed_joints=S_SEED, start=_S_START, legs=_s_legs(), correction_key="s_path",
     board="朝向 +20° 的方向，距 S 点光心约 1.2 m")
+
+# ------------------------------------------------------------------ S 点起步的低速单程直线
+LINEAR_50_NAME = "linear_50"
+_LINEAR_50_STROKE_MM = 400.0
+_S_HEADING_RAD = radians(S_PATH.start.heading)
+_LINEAR_50_END = replace(S_PATH.start, x=_LINEAR_50_STROKE_MM * cos(_S_HEADING_RAD),
+                         y=_LINEAR_50_STROKE_MM * sin(_S_HEADING_RAD))
+LINEAR_50 = replace(
+    S_PATH, description="从 S 点沿左目初始光轴直行 400 mm，目标匀速 50 mm/s，进出各停 5 s",
+    legs=(Leg(_LINEAR_50_END, "linear_end", speed_mm_s=50.0),),
+    correction_key=None, hold_before_s=5.0, hold_after_s=5.0, wiggle_side=-1,
+    board="使用 scanPair 原板位，确认终点和右同步摆动时仍能看见板")
 
 # ------------------------------------------------------------------ 空间 8 字（仅完整版）
 #            x      y      z     俯仰   横滚

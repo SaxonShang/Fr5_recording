@@ -448,7 +448,7 @@ def main(argv=None) -> int:
         print(f"失败：{exc}")
         return 1
     print(summary(r))
-    return 0
+    return int("acceptance" in r and not r["acceptance"]["passed"])
 
 
 if __name__ == "__main__":

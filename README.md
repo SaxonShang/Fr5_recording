@@ -184,6 +184,77 @@ MoveL 和组合段的 s 取法兰在弦上的投影，MoveC 取绕转轴转过�
 - 20004 只能有一个连接，相机同一时间只能被一个程序打开。
 - 大批数据用 USB SSD 拷，WiFi 拷 40 GB 要 6–7 小时。
 
+### 同场景的 S 形无人／有人配对录制
+
+按上面的开工和带板核验流程准备。两条都沿用 `s_path` 路径和相机设置，背景摆设和光照保持一致。先确认一条始终位于机械臂运动范围之外的行走路线，标记起止位置和方向。参与者从画面外起步，沿约定路线走过一次并退出画面。两次同步摆动期间都留在画面外。
+
+如用 Windows 笔记本放提示音，在仓库根目录启动监听器（Box 地址变化时指定 `--host`）：
+
+```powershell
+python scripts/cue_listener.py
+```
+
+在 Box 本机终端试听，再录制。`cue-test` 只发三次测试提示。两条用相同的 `--scene`，目录后缀分别是 `-static` 和 `-people`。有人录制要求当场确认。
+
+```bash
+cd ~/ROBOT/fr5_verify
+python3 run_session.py cue-test
+python3 run_session.py record s_path --scene sceneNew
+python3 run_session.py record s_path --scene sceneNew --cue
+```
+
+| 提示 | 触发时刻 | 参与者动作 |
+|---|---|---|
+| 准备（一短声） | 前同步摆动结束，进入 `hold_before` | 留在画面外准备 |
+| 经过（三声高音） | S 形第 4 段 `leg_4` 即将开始 | 沿约定路线走过画面 |
+| 离场（两声低音） | 第 9 段 `leg_9` 即将开始 | 若仍在画面内，沿约定路线退出，此后留在画面外 |
+
+把这对录制单独存放，例如 `data/recordings_dynamic_pair/`。`save_data/motion_log.json` 记录 `scene`、`people_expected`，有人录制还会写 `cue_events`，包含 `event`、`segment`、`box_realtime_ns`（Unix 纳秒）和 `message`。把提示时刻除以 `1e6`，在 `img_timeline.csv` 的 `zed_timestamp_ms` 附近找候选帧，再看左目图像标注实际入画和出画帧。日志记的是 Box 发出提示的时间，播放、SSH 传输和人员反应都会延后实际动作。录后照常检查图像错位和 IMU 间隔。
+
+### 前进、倒车与扫视配对 `forward_scan`
+
+沿用 S 形起始位姿。光心沿起点光轴移动，前进三次、倒车三次，中间停在距 S 点 100 mm 的位置扫视一次，最后回到 S 点。表中的正值朝 S 点正前方，负值在 S 点后方。纵向范围 600 mm，累计行程 2480 mm。主运动设计用时约 31.2 s，前进和倒车巡航分别为 100 和 90 mm/s，换向前平滑减速。偏航在向右 20° 到向左 18° 之间，前后仍有静止段和向右的同步摆动。
+
+| 阶段 | 纵向位置 | 镜头动作 |
+|---|---|---|
+| 第一次前进 | `0 → +420 mm` | 右看、左看、回正 |
+| 第一次倒车 | `+420 → −180 mm` | 左看后转向右侧 |
+| 第二次前进 | `−180 → +380 mm` | 从右扫到左再回正，安排人经过 |
+| 第二次倒车 | `+380 → +100 mm` | 观察右侧 |
+| 停车观察 | `+100 mm` | 原地从右扫到左 |
+| 第三次前进 | `+100 → +360 mm` | 从左扫到右再回正 |
+| 第三次倒车 | `+360 → 0 mm` | 左看后回正，回到 S 点 |
+
+```bash
+cd ~/ROBOT/fr5_verify
+python3 -B run_session.py plan forward_scan
+python3 -B run_session.py record forward_scan --scale 0.2 --tag rehearsal
+python3 -B run_session.py record forward_scan --tag board-check
+python3 -B run_session.py record forward_scan --scene scanPair
+python3 -B run_session.py record forward_scan --scene scanPair --cue
+```
+
+重新搭景后先低速演练，核对最远伸出位置和 S 点后方的退让空间，再以录制速度带板验收。预热可使用 `warmup s_path`。真值沿用手眼外参和两段同步摆动得到的时间偏移。无人版和有人版采用同一场景名、布景、光照和路线。有人版在前同步结束时发准备提示，第二次前进经过 `−60 mm` 时发经过提示，经过 `+330 mm` 时发离场提示。参与者沿机械臂扫掠范围之外的路线经过。
+
+`motion_log.json` 中 `leg_1` 是整个主运动。`forward_scan.phases` 保存每段的设计时间和位姿，`milestones` 保存实际经过指定位置的方向与 Box Unix 纳秒，`servoj` 保存实际发令时长和光心偏离。比较配准时可按 `moving_box_ns` 到 `arrived_box_ns` 取主运动。有人版将 `cue_events` 对照 `img_timeline.csv` 定位候选帧，再用图像标注实际可见区间。
+
+`servoj` 同时记录最大发令间隔、迟到次数和实际发送点数，即使录制中止也会保留统计。如果 Box 开机后日期回到 1970 年，先启用网络对时（`sudo timedatectl set-ntp true`），用 `timedatectl status` 核对本地日期后再录制。
+
+### 50 mm/s 直线与进出停驻 `linear_50`
+
+沿用 `scanPair` 布景和 S 形的 S 点。主运动沿左目初始光轴直行 400 mm，姿态固定，MoveL 巡航目标 50 mm/s。进入主运动前和到位后各静止 5 s，前后另外保留对时同步摆动和首尾静止。两条均保持原板位。有人版在主运动开始时提示经过，停车后提示离场，行走路线位于机械臂扫掠体积之外。
+
+录这两条前，将机械臂 WebApp 自动模式的全局速度调到 **10%**。脚本使用独立保存的 `speed_calibration_10.json`，得到主段 MoveL 指令约 49.97%。正式录制用默认 `--scale 1.0`。此前的 S 形、扫视和高速标定仍使用各自原来的设置。
+
+```bash
+cd ~/ROBOT/fr5_verify
+python3 -B run_session.py plan linear_50
+python3 -B run_session.py record linear_50 --scene scanPair
+python3 -B run_session.py record linear_50 --scene scanPair --cue
+```
+
+在 `motion_log.json` 中用 `hold_before`、`leg_1`、`hold_after` 定位停驻、平移和停驻。巡航速度见 `leg_1.measured.linear_mm_s`。需要取稳态帧时，可用机械臂实测进度筛选中间 20%–80%（80–320 mm）再核对实际速度。动态可见窗口以原始图像标注为准。
+
 ## 6. 输出数据
 
 每条录制一个目录（Box 上）：

@@ -12,6 +12,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -204,6 +205,13 @@ class BoardCheckTest(unittest.TestCase):
                             ("time_scan", {"best_delta_ms": 1.6, "at_edge": False}), ("time_scan", {"best_delta_ms": 0.0, "at_edge": True}),
                             ("time_scan", None)):
             self.assertFalse(bc.acceptance({**good, key: change})["passed"], (key, change))
+
+    def test_cli_returns_failure_when_board_acceptance_fails(self):
+        for passed, status in ((True, 0), (False, 1)):
+            with self.subTest(passed=passed), \
+                    mock.patch.object(bc, "check", return_value={"acceptance": {"passed": passed}}), \
+                    mock.patch.object(bc, "summary", return_value="带板验收"), mock.patch("builtins.print"):
+                self.assertEqual(bc.main(["save_data"]), status)
 
 
 if __name__ == "__main__":

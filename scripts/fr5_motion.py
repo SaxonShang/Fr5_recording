@@ -20,6 +20,7 @@ import math
 import threading
 import time
 import xmlrpc.client
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -49,6 +50,12 @@ STALL_MM, STALL_DEG = 0.05, 0.02
 STATE_LOST_S = 2.0           # 运动中超过这么久没有新的状态包（20004 断开），就中止
 CALL_RETURN_S = 3.0          # 阻塞式指令（MoveC）到位后最多再等这么久让调用返回
 FRESH_S = 0.1                # 发运动指令前，最新状态包必须是这么久之内到达的（正常每 10 ms 一包）
+SERVO_PERIOD_S = 0.008       # FAIRINO ServoJ 的默认周期
+SERVO_LATE_GAP_S = 4 * SERVO_PERIOD_S
+SERVO_ABORT_GAP_S = 6 * SERVO_PERIOD_S
+SERVO_MAX_LATE_PER_S = 3     # 放行孤立调度抖动，持续抖动仍中止
+SERVO_RPC_TIMEOUT_S = 0.15   # 伺服调用中断时，主线程转入应急停止
+SERVO_LINE_TOL_MM = 8.0      # 实际光心偏离规划直线超过此值就中止
 ONSET_MM, ONSET_DEG = 0.1, 0.05   # 实测用时：从离开起点这么远开始算
 DAY_MS = 86_400_000
 
@@ -138,6 +145,24 @@ def rotation_blur_px(rate_deg_s: float, exposure_us: float) -> float:
 
 
 # ------------------------------------------------------------------ 规划
+@dataclass(frozen=True)
+class ProgressMark:
+    name: str
+    forward_mm: float
+    direction: int
+
+    def crossed(self, previous_mm: float, current_mm: float) -> bool:
+        return self.direction * (previous_mm - self.forward_mm) < 0.0 <= self.direction * (current_mm - self.forward_mm)
+
+
+@dataclass
+class ServoPath:
+    flanges: np.ndarray          # 等时间采样的规划法兰位姿，包含首尾
+    duration_s: float
+    milestones: tuple[ProgressMark, ...] = ()   # 按经过顺序记录指定位置的 Box 时刻
+    joints: list | None = None   # 控制器沿同一构型求解的关节轨迹
+
+
 @dataclass
 class Segment:
     name: str
@@ -156,7 +181,7 @@ class Segment:
     expect_mm_s: float | None = None    # 预计法兰线速度；speed_known=False 时是上限
     expect_deg_s: float | None = None
     speed_known: bool = False     # True：按速度标定算出的预计值
-    motion: str = "L"             # "L"：MoveL（法兰直线）；"C"：MoveC（经过 via 的圆弧，绕光心旋转）
+    motion: str = "L"             # L: MoveL，C: MoveC，J: 连续 ServoJ
     arc_axis: np.ndarray | None = None  # MoveC：旋转轴（基坐标系单位向量）和转角（右手定则，°）
     arc_deg: float = 0.0
     via_flange: list | None = None      # MoveC 的中间点（转一半）
@@ -167,6 +192,7 @@ class Segment:
     joint_rates: list | None = None     # 每个采样间隔 [(间隔中点的进度 0–1, 每 mm / 每 ° 几度)]（check_plan 填）
     max_rate_deg_s: float = 0.0   # MoveL 组合段（同时平移和转动）：转动不超过这个角速度，apply_speed 按它和 speed_mm_s 定用时
     log: dict = field(default_factory=dict)
+    servo_path: ServoPath | None = None
 
 
 @dataclass
@@ -342,6 +368,12 @@ def fill_geometry(segments: list[Segment], current_flange: np.ndarray) -> None:
         if seg.kind != "move":
             continue
         target = fr5_to_matrix(seg.flange)
+        if seg.servo_path is not None:
+            flanges = seg.servo_path.flanges
+            seg.distance_mm = float(np.linalg.norm(np.diff(flanges[:, :3, 3], axis=0), axis=1).sum() * 1000.0)
+            seg.angle_deg = sum(rotation_deg(a, b) for a, b in zip(flanges[:-1], flanges[1:]))
+            prev = target
+            continue
         chord = float(np.linalg.norm(target[:3, 3] - prev[:3, 3]) * 1000.0)
         seg.angle_deg = rotation_deg(prev, target)
         half = math.radians(seg.angle_deg) / 2.0
@@ -356,6 +388,15 @@ def apply_speed(segments: list[Segment], model: SpeedModel | None, scale: float)
     problems = []
     for seg in segments:
         if seg.kind != "move":
+            continue
+        if seg.servo_path is not None:
+            seg.duration_s = seg.servo_path.duration_s / scale
+            interval = seg.duration_s / (len(seg.servo_path.flanges) - 1)
+            seg.expect_mm_s = seg.speed_mm_s * scale
+            seg.expect_deg_s = seg.max_rate_deg_s * scale
+            seg.speed_known = True
+            if seg.servo_path.joints is not None:
+                seg.joint_rate = float(np.abs(np.diff(seg.servo_path.joints, axis=0)).max() / interval)
             continue
         k_lin = model.mm_s_per_pct if model else None
         k_rot = model.wiggle_deg_s_per_pct if model else None
@@ -457,6 +498,15 @@ def check_plan(rpc, segments: list[Segment], current_flange: np.ndarray, current
             continue
         target = fr5_to_matrix(seg.flange)
         n = max(1, math.ceil(seg.distance_mm / PATH_STEP_MM), math.ceil(seg.angle_deg / PATH_STEP_DEG))
+        servo = seg.servo_path
+        if servo is not None:
+            servo.joints = None
+            if (np.linalg.norm(prev[:3, 3] - servo.flanges[0, :3, 3]) * 1000.0 > ARRIVE_POS_MM
+                    or rotation_deg(prev, servo.flanges[0]) > ARRIVE_ROT_DEG):
+                problems.append(f"{seg.name}: 伺服首点与上一段终点不一致")
+                prev = target
+                continue
+            n = len(servo.flanges) - 1
         if seg.motion == "C":
             n += n % 2                                # 偶数：中间点正好是一个采样点
             end = path_flange(seg, prev, target, 1.0, f_t_c)
@@ -471,7 +521,7 @@ def check_plan(rpc, segments: list[Segment], current_flange: np.ndarray, current
         for k in range(1, n + 1):
             u = k / n
             returning = not seg.recorded and k < n                    # 移到起点途中可以从范围外往回走
-            sample = path_flange(seg, prev, target, u, f_t_c)
+            sample = servo.flanges[k] if servo is not None else path_flange(seg, prev, target, u, f_t_c)
             cam_z = float((sample @ f_t_c)[2, 3])
             deficit = max(0.0, min_camera_z_m - cam_z)
             if deficit > (z_slack if returning else 0.0) + 1e-6:
@@ -491,6 +541,9 @@ def check_plan(rpc, segments: list[Segment], current_flange: np.ndarray, current
             step = max(abs(a - b) for a, b in zip(q, ref))
             rate_step = step                                  # 换算关节速度用：每个采样间隔的关节变化
             if step > max_joint_step_deg:                     # 先细分重算：连续变化得快就放行，真的跳了才算问题
+                if servo is not None:
+                    problems.append(f"{seg.name}: 路径 {u:.0%} 处关节一步变化 {step:.1f}°，可能跳支")
+                    break
                 q_fine, worst = _refine_step(rpc, seg, prev, target, (k - 1) / n, u, ref, f_t_c, max_joint_step_deg)
                 if q_fine is None:
                     problems.append(f"{seg.name}: 路径 {u:.0%} 处关节一步变化 {step:.1f}°（细分后仍有一步 "
@@ -498,11 +551,12 @@ def check_plan(rpc, segments: list[Segment], current_flange: np.ndarray, current
                     break
                 q = q_fine
                 rate_step = worst * REFINE_PARTS              # 细分后最快那一份换回整步，关节速度按它算（偏保守）
-            if strict:
+            if strict or servo is not None:
                 if _config(q) != config0:
                     problems.append(f"{seg.name}: 路径 {u:.0%} 处构型变了（J3、J5 变号）：{np.round(q, 1).tolist()}")
                     break
-                near = [f"J{j + 1} {q[j]:+.1f}°" for j in (2, 4) if abs(q[j]) < singular_margin_deg]
+                near = [f"J{j + 1} {q[j]:+.1f}°" for j in (2, 4)
+                        if singular_margin_deg is not None and abs(q[j]) < singular_margin_deg]
                 if near and (seg.recorded or k == n):
                     problems.append(f"{seg.name}: 路径 {u:.0%} 处离奇异位形不到 {singular_margin_deg:g}°：{'、'.join(near)}")
                     break
@@ -514,7 +568,9 @@ def check_plan(rpc, segments: list[Segment], current_flange: np.ndarray, current
             if seg.motion == "C" and 2 * k == n:
                 seg.via_joints = q
         seg.joints = ref
-        if strict:
+        if servo is not None and len(seen) == n + 1:
+            servo.joints = seen
+        if strict or servo is not None:
             arr = np.asarray(seen, dtype=float)
             seg.log["joint_range"] = {"min": arr.min(axis=0).tolist(), "max": arr.max(axis=0).tolist(),
                                       "min_abs": np.abs(arr).min(axis=0).tolist()}
@@ -538,7 +594,9 @@ def joint_speed_problems(segments: list[Segment], max_deg_s: float, model: Speed
         if accel and seg.max_rate_deg_s > 0 and seg.expect_deg_s and model.accel_deg_s2:   # 组合段：线、角按同一时间律，加速时间取长的
             accel = speed / max(speed / accel, seg.expect_deg_s / model.accel_deg_s2)
         length = seg.angle_deg if rot else seg.distance_mm
-        if accel and seg.joint_rates and length > 0:
+        if seg.servo_path is not None:
+            w = seg.joint_rate
+        elif accel and seg.joint_rates and length > 0:
             w = max(r * min(speed, math.sqrt(2.0 * accel * u * length), math.sqrt(2.0 * accel * (1.0 - u) * length))
                     for u, r in seg.joint_rates)
         else:
@@ -625,9 +683,10 @@ def glass_clearance(segments: list[Segment], start_camera: np.ndarray, f_t_c: np
             n = math.ceil(rotation_deg(prev, target) / step_deg)
             if distance_m is not None:
                 n = max(n, math.ceil(np.linalg.norm((target @ f_t_c)[:3, 3] - (prev @ f_t_c)[:3, 3]) * 1000.0 / step_mm))
-        for u in [k / n for k in range(1, n)] + [1.0]:
-            camera = (target if u == 1.0 else path_flange(seg, prev, target, u, f_t_c)) @ f_t_c
-            c = check(camera)
+        flanges = (seg.servo_path.flanges if seg.servo_path is not None else
+                   [path_flange(seg, prev, target, k / n, f_t_c) for k in range(1, n)] + [target])
+        for flange in flanges:
+            c = check(flange @ f_t_c)
             if c < best:
                 best, where = c, seg.name
         prev = target
@@ -641,8 +700,10 @@ def pose_span(segments: list[Segment], start_camera: np.ndarray, f_t_c: np.ndarr
     for seg in segments:
         if seg.kind != "move" or not (seg.recorded or seg.name == "goto_start"):
             continue
-        for flange in [seg.flange] + ([seg.via_flange] if seg.via_flange else []):
-            vals.append(orientation_angles(r0.T @ (fr5_to_matrix(flange) @ f_t_c)[:3, :3]))
+        flanges = (seg.servo_path.flanges if seg.servo_path is not None else
+                   [fr5_to_matrix(f) for f in (seg.flange, seg.via_flange) if f is not None])
+        for flange in flanges:
+            vals.append(orientation_angles(r0.T @ (flange @ f_t_c)[:3, :3]))
     lo, hi = np.min(vals, axis=0), np.max(vals, axis=0)
     return {k: (float(lo[i]), float(hi[i])) for i, k in enumerate(("heading", "pitch", "roll"))}
 
@@ -796,6 +857,18 @@ class BlockingCall:
         return None if self.result == 0 else f"返回错误码 {self.result}"
 
 
+class _ServoTransport(xmlrpc.client.Transport):
+    """伺服命令超时即退出。SDK 和默认 XML-RPC Transport 都可能重发已送达的请求。"""
+
+    def make_connection(self, host):
+        conn = super().make_connection(host)
+        conn.timeout = SERVO_RPC_TIMEOUT_S
+        return conn
+
+    def request(self, host, handler, request_body, verbose=False):
+        return self.single_request(host, handler, request_body, verbose)
+
+
 class MotionRunner:
     """逐段执行：hold 只监视状态；move 发 MoveL / MoveC 后由状态判断到位，运动中做各项保护并记录实测。
     recorder 需提供 wait_state() 和 latest_monotonic（StateRecorder）。"""
@@ -832,12 +905,12 @@ class MotionRunner:
         if problem:
             raise MotionAborted(problem + "，请在 WebApp 处理后再运行")
 
-    def run(self, seg: Segment) -> None:
+    def run(self, seg: Segment, on_milestone=None) -> None:
         seg.log["start_box_ns"] = time.time_ns()
         if seg.kind == "hold":
             self._hold(seg)
         else:
-            self._move(seg)
+            self._move(seg, on_milestone)
         seg.log["end_box_ns"] = time.time_ns()
 
     def _hold(self, seg: Segment) -> None:
@@ -847,15 +920,93 @@ class MotionRunner:
             if problem:
                 raise MotionAborted(f"{seg.name}: {problem}")
 
-    def _move(self, seg: Segment) -> None:
-        if seg.percent is None or not MIN_PERCENT <= seg.percent <= 100.0:
+    def _servo_commands(self, rpc, seg: Segment, cancel: threading.Event, heartbeat: list[float]) -> int:
+        """按单调时钟发 ServoJ，拒绝超期的指令流，也不跳过轨迹点追赶时间。"""
+        path_joints = np.asarray(seg.servo_path.joints)
+        steps = math.ceil(seg.duration_s / SERVO_PERIOD_S)
+        progress = np.linspace(0.0, len(path_joints) - 1, steps + 1)
+        commands = np.column_stack([np.interp(progress, np.arange(len(path_joints)), axis)
+                                    for axis in path_joints.T]).tolist()
+        commands.extend([commands[-1]] * math.ceil(0.1 / SERVO_PERIOD_S))
+        if cancel.is_set():
+            raise MotionAborted("伺服已取消")
+        err = rpc.ServoMoveStart()
+        if err != 0:
+            raise MotionAborted(f"ServoMoveStart 返回错误码 {err}")
+        started = due = time.monotonic()
+        max_gap = 0.0
+        sent = late_count = 0
+        recent_late = deque()
+        try:
+            for i, joints in enumerate(commands):
+                if cancel.wait(max(0.0, due - time.monotonic())) or self.state_age() >= FRESH_S:
+                    raise MotionAborted("伺服已取消或机械臂状态过期")
+                now = time.monotonic()
+                gap = now - heartbeat[0] if i else 0.0
+                max_gap = max(max_gap, gap)
+                if gap > SERVO_ABORT_GAP_S:
+                    raise MotionAborted(f"ServoJ 指令超期（间隔 {gap * 1000:.1f} ms）")
+                if gap > SERVO_LATE_GAP_S:
+                    late_count += 1
+                    while recent_late and now - recent_late[0] >= 1.0:
+                        recent_late.popleft()
+                    recent_late.append(now)
+                    if len(recent_late) > SERVO_MAX_LATE_PER_S:
+                        raise MotionAborted(f"ServoJ 延迟过密（1 s 内 {len(recent_late)} 次大于 {SERVO_LATE_GAP_S * 1000:.0f} ms）")
+                if now - started > i * SERVO_PERIOD_S * 1.15 + 0.1:
+                    raise MotionAborted("ServoJ 发令总时长超过允许的调度延迟")
+                heartbeat[0] = now
+                # 与 Box 的 FAIRINO Python SDK V2.2.1 相同的控制器调用参数，最后一个参数为 id。
+                err = rpc.ServoJ(joints, [0.0] * 4, 0.0, 0.0, SERVO_PERIOD_S, 0.0, 0.0, 0)
+                if err != 0:
+                    raise MotionAborted(f"ServoJ 第 {i + 1} 点返回错误码 {err}")
+                sent += 1
+                # 以实际发送时刻重新安排下一个周期，延迟后仍逐点走完。
+                due = now + SERVO_PERIOD_S
+        finally:
+            finished = time.monotonic()
+            seg.log["servoj"].update(sent=sent, planned_commands=len(commands), late_gaps=late_count,
+                                     max_gap_ms=max_gap * 1000.0, stream_s=finished - started)
+            heartbeat[0] = finished
+            end_error = rpc.ServoMoveEnd()
+        return end_error
+
+    def _move(self, seg: Segment, on_milestone=None) -> None:
+        servo = seg.servo_path
+        if servo is None and (seg.percent is None or not MIN_PERCENT <= seg.percent <= 100.0):
             raise MotionAborted(f"{seg.name}: 速度百分比无效（{seg.percent}）")
         target = fr5_to_matrix(seg.flange)
         start_pkg = self.fresh(seg.name)
         start_pos = np.array(start_pkg.flange_cur_pos[:3])
         samples = [(ctrl_ms(start_pkg), list(start_pkg.flange_cur_pos))]
         call = None
-        if seg.motion == "C":
+        cancel = threading.Event() if servo is not None else None
+        if servo is not None:
+            if servo.joints is None or not seg.duration_s or seg.f_t_c is None:
+                raise MotionAborted(f"{seg.name}: 伺服轨迹未完成逆解与速度检查")
+            if np.max(np.abs(np.asarray(start_pkg.jt_cur_pos) - servo.joints[0])) > 0.5:
+                raise MotionAborted(f"{seg.name}: 当前关节角和伺服首点不一致")
+            camera_path = servo.flanges @ seg.f_t_c
+            line_start = camera_path[0, :3, 3]
+            line_axis = camera_path[0, :3, 2]
+            planned_mm = (camera_path[:, :3, 3] - line_start) @ line_axis * 1000.0
+            min_mm, max_mm = float(planned_mm.min()), float(planned_mm.max())
+            measured_min_mm = measured_max_mm = 0.0
+            previous_mm = 0.0
+            servo_dev_mm = 0.0
+            pending = iter(servo.milestones)
+            mark = next(pending, None)
+            seg.log["milestones"] = []
+            heartbeat = [time.monotonic()]
+            seg.log["servoj"] = {"cycle_s": SERVO_PERIOD_S}
+
+            def drive_servo():
+                with xmlrpc.client.ServerProxy(f"http://{self.rec.ip}:20003", transport=_ServoTransport()) as rpc:
+                    return self._servo_commands(rpc, seg, cancel, heartbeat)
+
+            call = BlockingCall(drive_servo)
+            cmd, err = "ServoJ", 0
+        elif seg.motion == "C":
             if seg.via_flange is None or seg.via_joints is None or seg.joints is None:
                 raise MotionAborted(f"{seg.name}: MoveC 缺中间点或关节角（没做 check_plan？）")
             rpc, percent, oacc = self.rpc, seg.percent, self.accel_percent
@@ -871,7 +1022,8 @@ class MotionRunner:
                                  velAccParamMode=0)
             cmd = "MoveL"
         seg.log["cmd_box_ns"] = time.time_ns()
-        seg.log[cmd.lower()] = {"vel_percent": seg.percent, "ovl": 100.0, "oacc": self.accel_percent}
+        if servo is None:
+            seg.log[cmd.lower()] = {"vel_percent": seg.percent, "ovl": 100.0, "oacc": self.accel_percent}
         if err != 0:
             raise MotionAborted(f"{seg.name}: {cmd} 返回错误码 {err}")
         # 超时只兜底；没到位又不动由 STALL_S 发现
@@ -891,12 +1043,15 @@ class MotionRunner:
         pivot_max = 0.0                           # 光心离旋转中心的最大偏离 mm
         try:
             while True:
-                pkg = self.latest()
+                pkg = self.latest(0.02) if servo is not None else self.latest()
                 problem = state_problem(pkg)
                 if problem:
                     raise MotionAborted(f"{seg.name}: {problem}")
                 if self.state_age() > STATE_LOST_S:
                     raise MotionAborted(f"{seg.name}: 超过 {STATE_LOST_S:.0f} s 没收到机械臂状态（20004 断开？），已中止")
+                if servo is not None and (self.state_age() >= FRESH_S or
+                                         (not call.done() and time.monotonic() - heartbeat[0] > SERVO_RPC_TIMEOUT_S)):
+                    raise MotionAborted(f"{seg.name}: 伺服指令或机械臂状态超时")
                 if call is not None and call.problem():
                     raise MotionAborted(f"{seg.name}: {cmd} {call.problem()}")
                 pose6 = list(pkg.flange_cur_pos)
@@ -919,6 +1074,26 @@ class MotionRunner:
                         raise MotionAborted(f"{seg.name}: 实测角速度 {w:.1f} °/s 超过上限 {limit_rot:.1f} °/s，"
                                             "已中止（WebApp 速度百分比改过？重跑 speed-test）")
                 current = fr5_to_matrix(pose6)
+                if servo is not None:
+                    delta = (current @ seg.f_t_c)[:3, 3] - line_start
+                    forward_m = float(delta @ line_axis)
+                    forward_mm = forward_m * 1000.0
+                    measured_min_mm = min(measured_min_mm, forward_mm)
+                    measured_max_mm = max(measured_max_mm, forward_mm)
+                    dev_mm = float(np.linalg.norm(delta - forward_m * line_axis) * 1000.0)
+                    servo_dev_mm = max(servo_dev_mm, dev_mm)
+                    if dev_mm > SERVO_LINE_TOL_MM:
+                        raise MotionAborted(f"{seg.name}: 光心偏离直线 {dev_mm:.1f} mm，超过 {SERVO_LINE_TOL_MM:g} mm")
+                    if not min_mm - SERVO_LINE_TOL_MM <= forward_mm <= max_mm + SERVO_LINE_TOL_MM:
+                        raise MotionAborted(f"{seg.name}: 光心纵向位置 {forward_mm:.1f} mm 超出规划行程")
+                    while mark is not None and mark.crossed(previous_mm, forward_mm):
+                        event = {"name": mark.name, "target_forward_mm": mark.forward_mm, "forward_mm": forward_mm,
+                                 "direction": mark.direction, "box_realtime_ns": time.time_ns()}
+                        seg.log["milestones"].append(event)
+                        if on_milestone is not None:
+                            on_milestone(event)
+                        mark = next(pending, None)
+                    previous_mm = forward_mm
                 if seg.pivot is not None:
                     dev = float(np.linalg.norm((current @ seg.f_t_c)[:3, 3] - seg.pivot) * 1000.0)
                     pivot_max = max(pivot_max, dev)
@@ -927,7 +1102,9 @@ class MotionRunner:
                                             "已中止（MoveC 的路径和预期不符）")
                 arrived = (np.linalg.norm(current[:3, 3] - target[:3, 3]) * 1000.0 < ARRIVE_POS_MM
                            and rotation_deg(current, target) < ARRIVE_ROT_DEG)
-                if arrived and pkg.robot_state == 1:
+                if arrived and pkg.robot_state == 1 and (servo is None or (moving_seen and call.done())):
+                    if servo is not None and mark is not None:
+                        raise MotionAborted(f"{seg.name}: 已返回终点但没有通过路线标记 {mark.name}")
                     seg.log["arrived_box_ns"] = time.time_ns()
                     if call is not None:
                         if not call.done(CALL_RETURN_S):
@@ -944,6 +1121,10 @@ class MotionRunner:
                 if time.monotonic() > timeout:
                     raise MotionAborted(f"{seg.name}: 超时没有到位（robot_state={pkg.robot_state}）")
         finally:
+            if servo is not None:
+                cancel.set()
+                seg.log["servoj"]["line_dev_max_mm"] = servo_dev_mm
+                seg.log["servoj"]["forward_range_mm"] = [measured_min_mm, measured_max_mm]
             if len(samples) > 1:
                 seg.log["measured"] = motion_stats(samples)
             if seg.pivot is not None:
